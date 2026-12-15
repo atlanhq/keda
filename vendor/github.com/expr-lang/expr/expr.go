@@ -56,6 +56,9 @@ func Operator(operator string, fn ...string) Option {
 
 // ConstExpr defines func expression as constant. If all argument to this function is constants,
 // then it can be replaced by result of this func call on compile step.
+//
+// The function is looked up when the option is applied, so pass ConstExpr after
+// the Env or Function option that defines it.
 func ConstExpr(fn string) Option {
 	return func(c *conf.Config) {
 		c.ConstExpr(fn)
@@ -195,9 +198,14 @@ func EnableBuiltin(name string) Option {
 
 // WithContext passes context to all functions calls with a context.Context argument.
 func WithContext(name string) Option {
-	return Patch(patcher.WithContext{
-		Name: name,
-	})
+	return func(c *conf.Config) {
+		c.Visitors = append(c.Visitors, patcher.WithContext{
+			Name:      name,
+			Functions: c.Functions,
+			Env:       &c.Env,
+			NtCache:   &c.NtCache,
+		})
+	}
 }
 
 // Timezone sets default timezone for date() and now() builtin functions.

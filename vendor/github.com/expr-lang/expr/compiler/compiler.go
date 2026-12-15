@@ -55,6 +55,10 @@ func Compile(tree *parser.Tree, config *conf.Config) (program *Program, err erro
 			c.emit(OpCast, 2)
 		case reflect.Bool:
 			c.emit(OpCast, 3)
+		case reflect.Int8, reflect.Int16, reflect.Int32,
+			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+			reflect.Float32:
+			c.emit(OpCast, CastKind+int(c.config.Expect))
 		}
 		if c.config.Optimize {
 			c.optimize()
@@ -254,6 +258,8 @@ func (c *compiler) compile(node ast.Node) {
 		c.BoolNode(n)
 	case *ast.StringNode:
 		c.StringNode(n)
+	case *ast.BytesNode:
+		c.BytesNode(n)
 	case *ast.ConstantNode:
 		c.ConstantNode(n)
 	case *ast.UnaryNode:
@@ -300,7 +306,7 @@ func (c *compiler) IdentifierNode(node *ast.IdentifierNode) {
 		c.emit(OpLoadVar, index)
 		return
 	}
-	if node.Value == "$env" {
+	if node.Value == "$env" && (c.config == nil || !c.config.Disabled["$env"]) {
 		c.emit(OpLoadEnv)
 		return
 	}
@@ -407,6 +413,10 @@ func (c *compiler) BoolNode(node *ast.BoolNode) {
 }
 
 func (c *compiler) StringNode(node *ast.StringNode) {
+	c.emitPush(node.Value)
+}
+
+func (c *compiler) BytesNode(node *ast.BytesNode) {
 	c.emitPush(node.Value)
 }
 
@@ -754,6 +764,12 @@ func (c *compiler) MemberNode(node *ast.MemberNode) {
 
 func (c *compiler) SliceNode(node *ast.SliceNode) {
 	c.compile(node.Node)
+	// If the slice is optional, we need to jump over the slice operation.
+	// If no ChainNode (none c.chains) is used, do not compile the optional slice.
+	if node.Optional && len(c.chains) > 0 {
+		ph := c.emit(OpJumpIfNil, placeholder)
+		c.chains[len(c.chains)-1] = append(c.chains[len(c.chains)-1], ph)
+	}
 	if node.To != nil {
 		c.compile(node.To)
 		c.derefInNeeded(node.To)
@@ -931,6 +947,7 @@ func (c *compiler) BuiltinNode(node *ast.BuiltinNode) {
 		c.compile(node.Arguments[0])
 		c.derefInNeeded(node.Arguments[0])
 		c.emit(OpBegin)
+		var loopBreak int
 		c.emitLoop(func() {
 			if len(node.Arguments) == 2 {
 				c.compile(node.Arguments[1])
@@ -939,9 +956,25 @@ func (c *compiler) BuiltinNode(node *ast.BuiltinNode) {
 			}
 			c.emitCond(func() {
 				c.emit(OpIncrementCount)
+				// Early termination if threshold is set
+				if node.Threshold != nil {
+					c.emit(OpGetCount)
+					c.emit(OpInt, *node.Threshold)
+					c.emit(OpMoreOrEqual)
+					loopBreak = c.emit(OpJumpIfTrue, placeholder)
+					c.emit(OpPop)
+				}
 			})
 		})
 		c.emit(OpGetCount)
+		if node.Threshold != nil {
+			end := c.emit(OpJump, placeholder)
+			c.patchJump(loopBreak)
+			// Early exit path: pop the bool comparison result, push count
+			c.emit(OpPop)
+			c.emit(OpGetCount)
+			c.patchJump(end)
+		}
 		c.emit(OpEnd)
 		return
 
@@ -1076,10 +1109,15 @@ func (c *compiler) BuiltinNode(node *ast.BuiltinNode) {
 	case "sortBy":
 		c.compile(node.Arguments[0])
 		c.derefInNeeded(node.Arguments[0])
-		c.emit(OpBegin)
 		if len(node.Arguments) == 3 {
+			// Evaluate the order in the caller's scope, after the collection.
+			collection := c.addVariable("")
+			c.emit(OpStore, collection)
 			c.compile(node.Arguments[2])
+			c.emit(OpLoadVar, collection)
+			c.emit(OpBegin)
 		} else {
+			c.emit(OpBegin)
 			c.emit(OpPush, c.addConstant("asc"))
 		}
 		c.emit(OpCreate, 2)
@@ -1095,15 +1133,29 @@ func (c *compiler) BuiltinNode(node *ast.BuiltinNode) {
 	case "reduce":
 		c.compile(node.Arguments[0])
 		c.derefInNeeded(node.Arguments[0])
-		c.emit(OpBegin)
 		if len(node.Arguments) == 3 {
+			// Evaluate the initial value in the caller's scope, after the collection.
+			collection := c.addVariable("")
+			c.emit(OpStore, collection)
 			c.compile(node.Arguments[2])
 			c.derefInNeeded(node.Arguments[2])
+			c.emit(OpLoadVar, collection)
+			c.emit(OpBegin)
 			c.emit(OpSetAcc)
 		} else {
+			c.emit(OpBegin)
+			// When no initial value is provided, we use the first element as the
+			// accumulator. But first we must check if the array is empty to avoid
+			// an index out of range panic.
+			empty := c.emit(OpJumpIfEnd, placeholder)
 			c.emit(OpPointer)
 			c.emit(OpIncrementIndex)
 			c.emit(OpSetAcc)
+			jumpPastError := c.emit(OpJump, placeholder)
+			c.patchJump(empty)
+			c.emit(OpPush, c.addConstant(fmt.Errorf("reduce of empty array with no initial value")))
+			c.emit(OpThrow)
+			c.patchJump(jumpPastError)
 		}
 		c.emitLoop(func() {
 			c.compile(node.Arguments[1])
@@ -1117,8 +1169,20 @@ func (c *compiler) BuiltinNode(node *ast.BuiltinNode) {
 
 	if id, ok := builtin.Index[node.Name]; ok {
 		f := builtin.Builtins[id]
+		if err := builtinArgsError(f, len(node.Arguments)); err != nil {
+			c.emit(OpPush, c.addConstant(err))
+			c.emit(OpThrow)
+			return
+		}
 		for i, arg := range node.Arguments {
 			c.compile(arg)
+			if f.Fast != nil && i < len(node.Arguments)-1 {
+				// A Fast builtin takes one argument. Extra arguments can only
+				// reach here unchecked (see builtinArgsError); they are evaluated
+				// and dropped so they do not stay on the stack.
+				c.emit(OpPop)
+				continue
+			}
 			argType := arg.Type()
 			if argType.Kind() == reflect.Ptr || arg.Nature().IsUnknown(c.ntCache) {
 				if f.Deref == nil {
@@ -1135,10 +1199,14 @@ func (c *compiler) BuiltinNode(node *ast.BuiltinNode) {
 		if f.Fast != nil {
 			c.emit(OpCallBuiltin1, id)
 		} else if f.Safe != nil {
-			id := c.addConstant(f.Safe)
-			c.emit(OpPush, id)
-			c.debugInfo[fmt.Sprintf("const_%d", id)] = node.Name
-			c.emit(OpCallSafe, len(node.Arguments))
+			if arg, ok := EncodeBuiltinSafe(id, len(node.Arguments)); ok {
+				c.emit(OpCallBuiltinSafe, arg)
+			} else {
+				id := c.addConstant(f.Safe)
+				c.emit(OpPush, id)
+				c.debugInfo[fmt.Sprintf("const_%d", id)] = node.Name
+				c.emit(OpCallSafe, len(node.Arguments))
+			}
 		} else if f.Func != nil {
 			c.emitFunction(f, len(node.Arguments))
 		}
@@ -1146,6 +1214,51 @@ func (c *compiler) BuiltinNode(node *ast.BuiltinNode) {
 	}
 
 	panic(fmt.Sprintf("unknown builtin %v", node.Name))
+}
+
+// builtinArgsError returns an error if builtin f gets fewer arguments than
+// its Types allow (or none, for a Fast builtin). The checker reports a wrong
+// number of arguments at compile time, but it does not check the arguments of a
+// call on an unknown value, as in `x.Method(join())`. Such a call fails at run
+// time with this error instead of indexing past the arguments or underflowing
+// the stack. Builtins with only a Validate function check their own arguments.
+// Extra arguments are evaluated and ignored, as before.
+func builtinArgsError(f *builtin.Function, n int) error {
+	if f.Fast != nil {
+		if n == 0 {
+			return fmt.Errorf("invalid number of arguments for %s (expected 1, got 0)", f.Name)
+		}
+		return nil
+	}
+	least, most := -1, -1
+	for _, t := range f.Types {
+		in := t.NumIn()
+		if t.IsVariadic() {
+			in--
+			most = math.MaxInt
+		}
+		if least < 0 || in < least {
+			least = in
+		}
+		if in > most {
+			most = in
+		}
+	}
+	if n >= least {
+		return nil
+	}
+	var expected string
+	switch {
+	case most == math.MaxInt:
+		expected = fmt.Sprintf("at least %d", least)
+	case least == most:
+		expected = fmt.Sprintf("%d", least)
+	case most == least+1:
+		expected = fmt.Sprintf("%d or %d", least, most)
+	default:
+		expected = fmt.Sprintf("%d to %d", least, most)
+	}
+	return fmt.Errorf("invalid number of arguments for %s (expected %s, got %d)", f.Name, expected, n)
 }
 
 func (c *compiler) emitCond(body func()) {
@@ -1181,12 +1294,14 @@ func (c *compiler) emitLoopBackwards(body func()) {
 	c.emit(OpInt, 0)
 	c.emit(OpMoreOrEqual)
 	end := c.emit(OpJumpIfFalse, placeholder)
+	c.emit(OpPop)
 
 	body()
 
 	c.emit(OpDecrementIndex)
 	c.emit(OpJumpBackward, c.calcBackwardJump(begin))
 	c.patchJump(end)
+	c.emit(OpPop)
 }
 
 func (c *compiler) PredicateNode(node *ast.PredicateNode) {
