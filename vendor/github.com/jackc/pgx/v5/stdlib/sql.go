@@ -9,7 +9,7 @@
 //
 // Or from a keyword/value string.
 //
-//	db, err := sql.Open("pgx", "user=postgres password=secret host=localhost port=5432 database=pgx_test sslmode=disable")
+//	db, err := sql.Open("pgx", "user=postgres password=secret host=localhost port=5432 dbname=pgx_test sslmode=disable")
 //	if err != nil {
 //	  return err
 //	}
@@ -57,12 +57,25 @@
 //
 // # PostgreSQL Specific Data Types
 //
-// The pgtype package provides support for PostgreSQL specific types. *pgtype.Map.SQLScanner is an adapter that makes
-// these types usable as a sql.Scanner.
+// As of Go 1.27, database/sql allows drivers to implement their own scanning logic by implementing the
+// driver.RowsColumnScanner interface. This allows PostgreSQL types such as arrays to be scanned directly into Go
+// values such as slices.
+//
+//	var a []int64
+//	err := db.QueryRow("select '{1,2,3}'::bigint[]").Scan(&a)
+//
+// In older versions of Go, *pgtype.Map.SQLScanner can be used as an adapter that makes these types usable as a
+// sql.Scanner.
 //
 //	m := pgtype.NewMap()
 //	var a []int64
 //	err := db.QueryRow("select '{1,2,3}'::bigint[]").Scan(m.SQLScanner(&a))
+//
+// The pgtype package provides support for PostgreSQL specific types. These types can be used directly in Go 1.27 and
+// with *pgtype.Map.SQLScanner in older Go versions.
+//
+//	var r pgtype.Range[pgtype.Int4]
+//	err := db.QueryRow("select int4range(1, 5)").Scan(&r)
 package stdlib
 
 import (
@@ -192,6 +205,9 @@ func RandomizeHostOrderFunc(ctx context.Context, connConfig *pgx.ConnConfig) err
 	return nil
 }
 
+// GetConnector returns a driver.Connector that connects using config.
+//
+// [GetConnector2] is recommended instead.
 func GetConnector(config pgx.ConnConfig, opts ...OptionOpenDB) driver.Connector {
 	c := connector{
 		ConnConfig:    config,
@@ -204,6 +220,15 @@ func GetConnector(config pgx.ConnConfig, opts ...OptionOpenDB) driver.Connector 
 	for _, opt := range opts {
 		opt(&c)
 	}
+	legacy := c
+	c.connect = func(ctx context.Context) (*pgx.Conn, error) {
+		config := legacy.ConnConfig
+		if err := legacy.BeforeConnect(ctx, &config); err != nil {
+			return nil, err
+		}
+		return pgx.ConnectConfig(ctx, &config)
+	}
+
 	return c
 }
 
@@ -225,6 +250,9 @@ func GetPoolConnector(pool *pgxpool.Pool, opts ...OptionOpenDB) driver.Connector
 	return c
 }
 
+// OpenDB returns a *sql.DB that connects using config. It does not connect until it is first used.
+//
+// [OpenDB2] is recommended instead.
 func OpenDB(config pgx.ConnConfig, opts ...OptionOpenDB) *sql.DB {
 	c := GetConnector(config, opts...)
 	return sql.OpenDB(c)
@@ -244,6 +272,7 @@ func OpenDBFromPool(pool *pgxpool.Pool, opts ...OptionOpenDB) *sql.DB {
 type connector struct {
 	pgx.ConnConfig
 	pool          *pgxpool.Pool
+	connect       func(context.Context) (*pgx.Conn, error)
 	BeforeConnect func(context.Context, *pgx.ConnConfig) error // function to call before creation of every new connection
 	AfterConnect  func(context.Context, *pgx.Conn) error       // function to call after creation of every new connection
 	ResetSession  func(context.Context, *pgx.Conn) error       // function is called before a connection is reused
@@ -261,18 +290,13 @@ func (c connector) Connect(ctx context.Context) (driver.Conn, error) {
 	)
 
 	if c.pool == nil {
-		// Create a shallow copy of the config, so that BeforeConnect can safely modify it
 		connConfig = c.ConnConfig
-
-		if err = c.BeforeConnect(ctx, &connConfig); err != nil {
-			return nil, err
-		}
-
-		if conn, err = pgx.ConnectConfig(ctx, &connConfig); err != nil {
+		if conn, err = c.connect(ctx); err != nil {
 			return nil, err
 		}
 
 		if err = c.AfterConnect(ctx, conn); err != nil {
+			conn.Close(ctx)
 			return nil, err
 		}
 
@@ -555,6 +579,12 @@ func (c *Conn) ResetSession(ctx context.Context) error {
 		return driver.ErrBadConn
 	}
 
+	// Discard connection if it has an open transaction. This can happen if the
+	// application did not properly commit or rollback a transaction.
+	if c.conn.PgConn().TxStatus() != 'I' {
+		return driver.ErrBadConn
+	}
+
 	now := time.Now()
 	idle := now.Sub(c.lastResetSessionTime)
 
@@ -635,7 +665,7 @@ func (r *Rows) Columns() []string {
 		fields := r.rows.FieldDescriptions()
 		r.columnNames = make([]string, len(fields))
 		for i, fd := range fields {
-			r.columnNames[i] = string(fd.Name)
+			r.columnNames[i] = fd.Name
 		}
 	}
 
@@ -653,6 +683,10 @@ func (r *Rows) ColumnTypeDatabaseTypeName(index int) string {
 
 const varHeaderSize = 4
 
+// noTypeModifier is the type modifier PostgreSQL reports for a column whose type
+// was used without a precision or length specifier.
+const noTypeModifier = -1
+
 // ColumnTypeLength returns the length of the column type if the column is a
 // variable length type. If the column is not a variable length type ok
 // should return false.
@@ -662,26 +696,60 @@ func (r *Rows) ColumnTypeLength(index int) (int64, bool) {
 	switch fd.DataTypeOID {
 	case pgtype.TextOID, pgtype.ByteaOID:
 		return math.MaxInt64, true
-	case pgtype.VarcharOID, pgtype.BPCharArrayOID:
+	case pgtype.VarcharOID, pgtype.BPCharOID:
+		// An unconstrained varchar or bpchar is not limited, which
+		// database/sql represents as math.MaxInt64.
+		if fd.TypeModifier == -1 {
+			return math.MaxInt64, true
+		}
 		return int64(fd.TypeModifier - varHeaderSize), true
 	case pgtype.VarbitOID:
+		if fd.TypeModifier == -1 {
+			return math.MaxInt64, true
+		}
 		return int64(fd.TypeModifier), true
 	default:
 		return 0, false
 	}
 }
 
-// ColumnTypePrecisionScale should return the precision and scale for decimal
-// types. If not applicable, ok should be false.
+// ColumnTypePrecisionScale returns the precision and scale for numeric types
+// with a declared precision. For timestamp, timestamptz, time, timetz, and interval,
+// it returns a precision of 0 and the fractional seconds precision as the scale,
+// defaulting to 6 when no fractional seconds precision was declared.
+// For unconstrained numeric and other types, ok is false.
 func (r *Rows) ColumnTypePrecisionScale(index int) (precision, scale int64, ok bool) {
 	fd := r.rows.FieldDescriptions()[index]
 
 	switch fd.DataTypeOID {
 	case pgtype.NumericOID:
+		// numeric without a precision specifier accepts any precision and scale,
+		// so there is nothing to report.
+		if fd.TypeModifier == noTypeModifier {
+			return 0, 0, false
+		}
 		mod := fd.TypeModifier - varHeaderSize
 		precision = int64((mod >> 16) & 0xffff)
 		scale = int64(mod & 0xffff)
 		return precision, scale, true
+	case pgtype.TimestampOID, pgtype.TimestamptzOID, pgtype.TimeOID, pgtype.TimetzOID:
+		// The type modifier of these types is their fractional seconds precision:
+		// the number of digits kept after the decimal point, which is the scale.
+		// Numeric precision does not apply to these types, so it is reported as 0.
+		// Without a precision specifier they keep microseconds, the maximum
+		// PostgreSQL supports.
+		if fd.TypeModifier == noTypeModifier {
+			return 0, 6, true
+		}
+		return 0, int64(fd.TypeModifier), true
+	case pgtype.IntervalOID:
+		// An interval's type modifier packs the field range it was declared with in
+		// its high bits and its fractional seconds precision in its low 16 bits,
+		// which are all set when only a range was specified.
+		if fd.TypeModifier == noTypeModifier || fd.TypeModifier&0xffff == 0xffff {
+			return 0, 6, true
+		}
+		return 0, int64(fd.TypeModifier & 0xffff), true
 	default:
 		return 0, 0, false
 	}
@@ -693,25 +761,25 @@ func (r *Rows) ColumnTypeScanType(index int) reflect.Type {
 
 	switch fd.DataTypeOID {
 	case pgtype.Float8OID:
-		return reflect.TypeOf(float64(0))
+		return reflect.TypeFor[float64]()
 	case pgtype.Float4OID:
-		return reflect.TypeOf(float32(0))
+		return reflect.TypeFor[float32]()
 	case pgtype.Int8OID:
-		return reflect.TypeOf(int64(0))
+		return reflect.TypeFor[int64]()
 	case pgtype.Int4OID:
-		return reflect.TypeOf(int32(0))
+		return reflect.TypeFor[int32]()
 	case pgtype.Int2OID:
-		return reflect.TypeOf(int16(0))
+		return reflect.TypeFor[int16]()
 	case pgtype.BoolOID:
-		return reflect.TypeOf(false)
+		return reflect.TypeFor[bool]()
 	case pgtype.NumericOID:
-		return reflect.TypeOf(float64(0))
+		return reflect.TypeFor[float64]()
 	case pgtype.DateOID, pgtype.TimestampOID, pgtype.TimestamptzOID:
-		return reflect.TypeOf(time.Time{})
+		return reflect.TypeFor[time.Time]()
 	case pgtype.ByteaOID:
-		return reflect.TypeOf([]byte(nil))
+		return reflect.TypeFor[[]byte]()
 	default:
-		return reflect.TypeOf("")
+		return reflect.TypeFor[string]()
 	}
 }
 
@@ -720,7 +788,9 @@ func (r *Rows) Close() error {
 	return r.rows.Err()
 }
 
-func (r *Rows) Next(dest []driver.Value) error {
+// initValueFuncs prepares the database/sql representation of each column. Both
+// Next and ScanColumn use these conversions so their driver.Values agree.
+func (r *Rows) initValueFuncs() {
 	m := r.conn.conn.TypeMap()
 	fieldDescriptions := r.rows.FieldDescriptions()
 
@@ -851,6 +921,10 @@ func (r *Rows) Next(dest []driver.Value) error {
 			}
 		}
 	}
+}
+
+func (r *Rows) Next(dest []driver.Value) error {
+	r.initValueFuncs()
 
 	var more bool
 	if r.skipNext {
